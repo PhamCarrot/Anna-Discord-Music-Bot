@@ -90,7 +90,7 @@ def reason_text(reason: ErrorReason) -> str:
         ErrorReason.TIMEOUT: "The source took too long to respond.",
         ErrorReason.DECODER: "FFmpeg could not decode this stream.",
         ErrorReason.NETWORK: "I couldn't connect to the source.",
-        ErrorReason.UNAUTHORIZED: "The source denied access. Check the source configuration.",
+        ErrorReason.UNAUTHORIZED: "The source requires sign-in from this host before it will play the track.",
         ErrorReason.UNSUPPORTED_TYPE: "This type of content is unsupported.",
         ErrorReason.UNKNOWN: "An unexpected error occurred while opening this source.",
     }

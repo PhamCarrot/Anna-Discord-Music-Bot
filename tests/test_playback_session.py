@@ -446,15 +446,18 @@ async def test_loop_queue_keeps_playing_in_empty_channel():
 
 @pytest.mark.asyncio
 async def test_loop_track_error_retries_once_then_skips_without_looping():
-    session, driver, _slots, events = make_session()
+    clock = MutableClock()
+    session, driver, _slots, events = make_session(clock=clock)
     first = item("a")
     second = item("b")
     await session.enqueue([first, second])
     await wait_for(lambda: session.state is SessionState.PLAYING)
     await session.set_loop(LoopMode.TRACK)
+    clock.now += 23
     driver.finish(RuntimeError("decoder died"))
     await wait_for(lambda: len(driver.plays) == 2)
     assert session.current is not None and session.current.item is first
+    assert driver.plays[1][2] == 23
     driver.finish(RuntimeError("decoder died again"))
     await wait_for(lambda: len(driver.plays) == 3)
     assert session.current is not None and session.current.item is second

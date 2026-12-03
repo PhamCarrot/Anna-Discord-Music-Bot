@@ -155,6 +155,9 @@ class SetupConfirmView(discord.ui.View):
         if missing:
             content += "\nMissing permissions:\n" + "\n".join(f"- {item}" for item in missing)
         await interaction.response.edit_message(content=content, view=None)
+        panel = self.bot.panels.get(interaction.guild.id)
+        if session is not None and panel is not None and panel.channel.id != self.text_channel_id:
+            await self.bot.refresh_panel(session, regenerate_banner=session.current is not None)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:

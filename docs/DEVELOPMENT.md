@@ -16,7 +16,7 @@ The test suite runs offline. Playback tests use fake Discord clients and source 
 | --- | --- |
 | `main.py`, `bot/config.py`, `bot/preflight.py` | Application startup, environment settings, and runtime checks. |
 | `bot/discord_ui/` | Slash commands, channel setup, Now Playing, and button interactions. |
-| `bot/sources/` | Link routing and SoundCloud extraction through yt-dlp. |
+| `bot/sources/` | Link routing and YouTube and SoundCloud adapters backed by yt-dlp. |
 | `bot/playback/` | Sessions, queue, voice connections, FFmpeg, and playback slots. |
 | `bot/storage.py` | SQLite schema and persistent server settings, playlists, and favourites. |
 
@@ -24,7 +24,7 @@ The test suite runs offline. Playback tests use fake Discord clients and source 
 
 Each guild has one playback session. The session serializes controls and tracks a generation for the active stream. A callback from an old generation cannot advance a new track. The shared slot manager limits concurrent streams across all guilds.
 
-The SoundCloud adapter resolves the audio URL at playback time. Keep the original track reference in the queue and database. Keep resolved stream URLs and request headers in memory and out of logs.
+Each adapter resolves the audio URL at playback time. Keep the original track reference in the queue and database. Keep resolved stream URLs and request headers in memory and out of logs.
 
 SQLite stores server settings, shared playlists, and user favourites. Active sessions and pending queues live in memory and end when the process restarts. Check database migrations with an existing database before deploying a schema change.
 

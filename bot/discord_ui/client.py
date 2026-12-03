@@ -13,6 +13,7 @@ from bot.playback.models import OperationResult, QueueItem, SessionEvent, Sessio
 from bot.playback.session import AudioSlotManager, PlaybackSession
 from bot.sources.manager import SourceManager
 from bot.sources.soundcloud import SoundCloudClient
+from bot.sources.youtube import YouTubeClient
 from bot.storage import Storage
 
 log = logging.getLogger(__name__)
@@ -24,8 +25,7 @@ class MusicBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents, help_command=None)
         self.config = config
         self.storage = Storage(config.database_path)
-        soundcloud = SoundCloudClient()
-        self.sources = SourceManager(soundcloud, import_limit=config.import_limit)
+        self.sources = SourceManager(SoundCloudClient(), import_limit=config.import_limit, youtube=YouTubeClient())
         self.slots = AudioSlotManager(config.audio_slots)
         self.playback = PlaybackManager(
             self.sources,
@@ -75,8 +75,9 @@ class MusicBot(commands.Bot):
     ) -> None:
         if self.user is not None and member.id == self.user.id and after.channel is None:
             session = self.playback.get(member.guild.id)
-            if session is not None:
-                await session.end_session("The bot was disconnected from the voice channel")
+            if session is not None and session.state is not SessionState.ENDED:
+                log.warning("Discord removed voice in guild %s during %s", member.guild.id, session.state)
+                await session.end_session("Disconnected from voice. Run `/play` to start a new session.")
             return
         session = self.playback.get(member.guild.id)
         if session is None:
@@ -88,31 +89,62 @@ class MusicBot(commands.Bot):
         listeners = sum(1 for voice_member in channel.members if not voice_member.bot)
         await session.set_listener_count(listeners)
 
-    async def _handle_session_event(self, guild_id: int, event: SessionEvent) -> None:
-        session = self.playback.get(guild_id)
-        if session is None:
+    async def _handle_session_event(self, session: PlaybackSession, event: SessionEvent) -> None:
+        guild_id = session.guild_id
+        if event.type in {"ended", "stopped"}:
+            panel = self.panels.get(guild_id)
+            if panel is not None and panel.session is session:
+                self.panels.pop(guild_id)
+                title = "Music stopped" if event.type == "stopped" else "Playback ended"
+                await self._finish_panel(panel, event.message or "Playback session ended.", title=title)
+            return
+        if self.playback.get(guild_id) is not session or session.state is SessionState.ENDED:
             return
         if event.type not in {"queued", "volume", "removed", "moved", "shuffled", "loop"}:
             log.info("guild %s playback event %s: %s", guild_id, event.type, event.message)
+        show_banner = event.type == "started" and event.generation == session.generation
+        await self.refresh_panel(session, regenerate_banner=show_banner)
+
+    async def refresh_panel(self, session: PlaybackSession, *, regenerate_banner: bool = False) -> None:
         panel = await self.get_panel(session)
         if panel is None:
             return
-        if event.type in {"ended", "stopped"}:
-            await panel.finish(session, event.message or "Playback session ended.")
-            return
-        await panel.refresh(session, regenerate_banner=event.type == "started")
+        try:
+            await panel.refresh(session, regenerate_banner=regenerate_banner)
+        except discord.HTTPException as exc:
+            log.warning(
+                "Now Playing update failed in channel %s (HTTP %s, Discord code %s)",
+                panel.channel.id,
+                exc.status,
+                exc.code,
+            )
+
+    async def _finish_panel(self, panel: PanelController, message: str, *, title: str) -> None:
+        try:
+            await panel.finish(message, title=title)
+        except discord.HTTPException as exc:
+            log.warning("Could not close Now Playing in channel %s (HTTP %s)", panel.channel.id, exc.status)
 
     async def get_panel(self, session: PlaybackSession) -> PanelController | None:
         settings = await self.storage.get_guild_settings(session.guild_id)
-        if settings.text_channel_id is None:
+        if (
+            settings.text_channel_id is None
+            or self.playback.get(session.guild_id) is not session
+            or session.state is SessionState.ENDED
+        ):
             return None
         channel = self.get_channel(settings.text_channel_id)
         if not isinstance(channel, discord.TextChannel):
             return None
         panel = self.panels.get(session.guild_id)
         if panel is None or panel.session is not session or panel.channel.id != channel.id:
-            panel = PanelController(self, session.guild_id, channel, session)
-            self.panels[session.guild_id] = panel
+            replacement = PanelController(self, session.guild_id, channel, session)
+            self.panels[session.guild_id] = replacement
+            if panel is not None:
+                await self._finish_panel(panel, "This Now Playing panel has been replaced.", title="Player moved")
+            if self.panels.get(session.guild_id) is not replacement:
+                return None
+            return replacement
         return panel
 
     async def send_ephemeral(self, interaction: discord.Interaction, content: str) -> None:

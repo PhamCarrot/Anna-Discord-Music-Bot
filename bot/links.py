@@ -13,10 +13,6 @@ class ParsedLink:
     playlist_id: str | None = None
 
 
-def _host(url: str) -> str:
-    return urlparse(url).netloc.lower().removeprefix("www.")
-
-
 def classify_link(raw: str) -> ParsedLink | None:
     text = raw.strip()
     if text.startswith("spotify:"):
@@ -24,10 +20,13 @@ def classify_link(raw: str) -> ParsedLink | None:
         if len(parts) >= 3 and parts[1] in {"track", "album", "playlist"}:
             return ParsedLink(SourceKind.SPOTIFY, text, parts[1], parts[2])
         return None
-    parsed = urlparse(text)
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return None
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return None
-    host = _host(text)
+    host = parsed.netloc.lower().removeprefix("www.")
     path = parsed.path.rstrip("/")
     parts = [part for part in path.split("/") if part]
     query = parse_qs(parsed.query)

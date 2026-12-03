@@ -6,7 +6,7 @@ from bot.playback.session import AudioSlotManager, PlaybackSession
 from bot.sources.manager import SourceManager
 
 DriverFactory = Callable[[Any], Any]
-ManagerEventHandler = Callable[[int, SessionEvent], Awaitable[None]]
+ManagerEventHandler = Callable[[PlaybackSession, SessionEvent], Awaitable[None]]
 
 
 class PlaybackManager:
@@ -33,23 +33,21 @@ class PlaybackManager:
         return self.sessions.get(guild_id)
 
     async def ensure_session(self, guild_id: int, voice_channel: Any, volume: int) -> tuple[PlaybackSession, bool]:
-        existing = self.sessions.get(guild_id)
-        if existing is not None and existing.state is SessionState.ENDED:
-            await existing.close()
-            self.sessions.pop(guild_id, None)
-            existing = None
-        if existing is not None:
-            if existing.voice_channel_id == voice_channel.id:
+        while (existing := self.sessions.get(guild_id)) is not None:
+            if existing.state is SessionState.ENDED:
+                await existing.close()
+            elif existing.voice_channel_id == voice_channel.id:
                 return existing, False
-            if existing.current is None and not existing.queue and existing.state is SessionState.WAITING:
+            elif existing.current is None and not existing.queue and existing.state is SessionState.WAITING:
                 await existing.end_session("The bot moved to another voice channel")
-                self.sessions.pop(guild_id, None)
             else:
                 raise RuntimeError("The bot is already playing in another voice channel")
+            if self.sessions.get(guild_id) is existing:
+                self.sessions.pop(guild_id)
 
         async def forward_event(event: SessionEvent) -> None:
             if self.event_handler is not None:
-                await self.event_handler(guild_id, event)
+                await self.event_handler(session, event)
 
         driver = self.driver_factory(voice_channel)
         session = PlaybackSession(
@@ -76,8 +74,8 @@ class PlaybackManager:
         if session is None:
             return OperationResult(False, "There is no active playback session")
         result = await session.stop()
-        if result.ok:
-            self.sessions.pop(guild_id, None)
+        if result.ok and self.sessions.get(guild_id) is session:
+            self.sessions.pop(guild_id)
         return result
 
     async def cleanup_finished(self) -> None:

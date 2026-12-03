@@ -1,8 +1,3 @@
-import asyncio
-import json
-import logging
-import sys
-
 from bot.models import (
     ErrorReason,
     ResolvedMedia,
@@ -12,8 +7,7 @@ from bot.models import (
     StreamDescriptor,
     TrackReference,
 )
-
-log = logging.getLogger(__name__)
+from bot.sources.ytdlp import YtDlpClient
 
 PREVIEW_MARKERS = ("preview", "snip")
 
@@ -52,21 +46,6 @@ def track_from_payload(data: dict) -> TrackReference | None:
     )
 
 
-def _classify_stderr(stderr: str) -> ErrorReason:
-    text = stderr.lower()
-    if "geo restriction" in text or "not available in your country" in text:
-        return ErrorReason.RESTRICTED
-    if "404" in text or "not found" in text:
-        return ErrorReason.NOT_FOUND
-    if "403" in text or "forbidden" in text or "private" in text:
-        return ErrorReason.RESTRICTED
-    if "429" in text or "too many requests" in text:
-        return ErrorReason.QUOTA
-    if "timed out" in text or "timeout" in text:
-        return ErrorReason.TIMEOUT
-    return ErrorReason.NETWORK
-
-
 def select_audio_format(formats: list) -> dict | None:
     candidates = []
     preview = False
@@ -96,54 +75,8 @@ def select_audio_format(formats: list) -> dict | None:
     return candidates[0][2]
 
 
-class SoundCloudClient:
-    def __init__(
-        self,
-        timeout: float = 25.0,
-        concurrency: int = 2,
-        python_executable: str | None = None,
-    ):
-        self.timeout = timeout
-        self.python_executable = python_executable or sys.executable
-        self._semaphore = asyncio.Semaphore(concurrency)
-
-    async def close(self) -> None:
-        return None
-
-    async def _run_extractor(self, args: list[str]) -> str:
-        command = [self.python_executable, "-m", "yt_dlp", "--ignore-config", *args]
-        async with self._semaphore:
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            try:
-                stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=self.timeout)
-            except (TimeoutError, asyncio.CancelledError):
-                process.kill()
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except TimeoutError:
-                    log.warning("yt-dlp did not exit after it was killed")
-                raise
-        if process.returncode != 0:
-            stderr_text = stderr.decode("utf-8", errors="replace")[-500:]
-            reason = _classify_stderr(stderr_text)
-            tail = stderr_text.splitlines()[-1][:160] if stderr_text else ""
-            log.info("yt-dlp exited with code %s: %s", process.returncode, tail)
-            raise SourceError(reason, f"SoundCloud extraction failed ({reason.value})")
-        return stdout.decode("utf-8", errors="replace")
-
-    async def _extract_json(self, args: list[str]) -> dict:
-        raw = await self._run_extractor(args)
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise SourceError(ErrorReason.NETWORK, "The SoundCloud extractor returned unreadable JSON") from exc
-        if not isinstance(payload, dict):
-            raise SourceError(ErrorReason.NETWORK, "The SoundCloud extractor returned an unexpected JSON type")
-        return payload
+class SoundCloudClient(YtDlpClient):
+    source_name = "SoundCloud"
 
     async def resolve_url(self, url: str) -> ResolvedMedia:
         payload = await self._extract_json(["--flat-playlist", "-J", url])

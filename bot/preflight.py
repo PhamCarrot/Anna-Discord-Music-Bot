@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import importlib.metadata
 import sys
 import tempfile
@@ -54,6 +55,12 @@ async def run_preflight(config: Config) -> PreflightReport:
     items.append(PreflightItem("discord.py", True, discord.__version__))
     davey_version = _package_version("davey")
     items.append(PreflightItem("davey", davey_version != "not installed", davey_version))
+    try:
+        importlib.import_module("nacl.secret")
+    except ImportError:
+        items.append(PreflightItem("PyNaCl", False, "Install the voice dependencies from requirements.txt"))
+    else:
+        items.append(PreflightItem("PyNaCl", True, _package_version("PyNaCl")))
     try:
         discord.opus.Encoder()
         items.append(PreflightItem("libopus", True, "Opus encoder is ready"))

@@ -17,7 +17,6 @@ class Config:
     queue_limit: int
     playlist_limit: int
     import_limit: int
-    progress_update_seconds: int
     idle_disconnect_seconds: int
     paused_release_seconds: int
 
@@ -62,7 +61,6 @@ def load_config(env_file: str | None = None, require_token: bool = True) -> Conf
         queue_limit=_int_env("MUSICBOT_QUEUE_LIMIT", 100, 1, 500),
         playlist_limit=_int_env("MUSICBOT_PLAYLIST_LIMIT", 200, 1, 1000),
         import_limit=_int_env("MUSICBOT_IMPORT_LIMIT", 50, 1, 200),
-        progress_update_seconds=_int_env("MUSICBOT_PROGRESS_UPDATE_SECONDS", 20, 5, 120),
         idle_disconnect_seconds=_int_env("MUSICBOT_IDLE_DISCONNECT_SECONDS", 120, 10, 3600),
         paused_release_seconds=_int_env("MUSICBOT_PAUSED_RELEASE_SECONDS", 300, 30, 86400),
     )

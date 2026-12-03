@@ -76,6 +76,7 @@ class PlaybackSession:
         self.queue: deque[QueueItem] = deque()
         self.history: list[QueueItem] = []
         self.current: ActivePlayback | None = None
+        self.last_playback_error: str | None = None
         self.accepting_new_tracks = True
         self.listener_count = 1
         self._state_lock = asyncio.Lock()
@@ -341,6 +342,7 @@ class PlaybackSession:
             async with self._state_lock:
                 self.queue.clear()
                 self.history.clear()
+                self.last_playback_error = None
                 self.current = None
                 self.state = SessionState.ENDED
                 self._cancel_idle_locked()
@@ -457,10 +459,10 @@ class PlaybackSession:
             "state": self.state.value,
             "loop": self.loop_mode.value,
             "current": active.item if active else None,
-            "position": self.position_seconds(),
             "queue": list(self.queue),
             "volume": self.volume,
             "accepting": self.accepting_new_tracks,
+            "last_playback_error": self.last_playback_error,
         }
 
     async def handle_driver_end(self, generation: int, error: Exception | None) -> None:
@@ -470,6 +472,7 @@ class PlaybackSession:
                 if active is None or active.generation != generation or self.state is SessionState.ENDED:
                     return
                 item = active.item
+                position = active.position(self.clock())
             async with self._voice_lock:
                 await self.driver.stop()
                 self._release_slot(active)
@@ -486,7 +489,7 @@ class PlaybackSession:
                         item,
                         error=type(error).__name__,
                     )
-                    self._schedule_playback_locked(item)
+                    self._schedule_playback_locked(item, position)
                 else:
                     if error is None:
                         self._remember_history(item)
@@ -496,9 +499,15 @@ class PlaybackSession:
                         if self.accepting_new_tracks and self.loop_mode is LoopMode.QUEUE:
                             self.queue.append(item)
                     elif error is not None:
+                        if isinstance(error, SourceError):
+                            self.last_playback_error = error.message
+                        elif isinstance(error, ConnectionError):
+                            self.last_playback_error = "The Discord voice connection was lost."
+                        else:
+                            self.last_playback_error = "Skipped a track that could not be played."
                         self._emit(
                             "track_error",
-                            "Skipped a track that could not be played",
+                            self.last_playback_error,
                             item,
                             error=type(error).__name__,
                         )
@@ -547,6 +556,7 @@ class PlaybackSession:
                     active.started_at = now
                     active.paused_total = 0.0
                     active.resource_released = False
+                    self.last_playback_error = None
                     if active.start_paused:
                         self.driver.pause()
                         active.paused_at = now
@@ -582,7 +592,8 @@ class PlaybackSession:
                     self.state = SessionState.WAITING
                     self._emit("capacity_full", reason_text(error.reason), item)
                     return
-                self._emit("track_error", reason_text(error.reason), item, error=error.message)
+                self.last_playback_error = reason_text(error.reason)
+                self._emit("track_error", self.last_playback_error, item, error=error.message)
                 should_disconnect = self._advance_locked()
             if should_disconnect:
                 await self.driver.disconnect()

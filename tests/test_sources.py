@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 
 import pytest
 
@@ -7,6 +8,8 @@ from bot.links import classify_link
 from bot.models import ErrorReason, SourceError, SourceKind
 from bot.sources.manager import SourceManager
 from bot.sources.soundcloud import SoundCloudClient, normalize_track_id, select_audio_format, track_from_payload
+from bot.sources.youtube import YouTubeClient
+from bot.sources.ytdlp import _classify_stderr
 
 TRACK_JSON = {
     "id": 45268079,
@@ -27,8 +30,8 @@ FORMAT_HLS = {
 }
 
 
-def fake_client(handler):
-    client = SoundCloudClient(timeout=1)
+def fake_client(handler, client_class=SoundCloudClient):
+    client = client_class(timeout=1)
 
     async def run(args):
         return handler(args)
@@ -41,6 +44,7 @@ def test_classify_supported_and_unsupported_links():
     assert classify_link("https://soundcloud.com/a/b").kind is SourceKind.SOUNDCLOUD
     assert classify_link("https://www.youtube.com/watch?v=x").kind is SourceKind.YOUTUBE
     assert classify_link("https://open.spotify.com/track/x").kind is SourceKind.SPOTIFY
+    assert classify_link("https://[") is None
 
 
 def test_track_payload_mapping_and_id_normalization():
@@ -153,9 +157,9 @@ async def test_open_stream_without_audio_format_is_restricted():
 
 @pytest.mark.asyncio
 async def test_stderr_classification():
-    from bot.sources.soundcloud import _classify_stderr
-
     assert _classify_stderr("ERROR: geo restriction") is ErrorReason.RESTRICTED
+    assert _classify_stderr("ERROR: Sign in to confirm your age") is ErrorReason.RESTRICTED
+    assert _classify_stderr("ERROR: Sign in to confirm you’re not a bot") is ErrorReason.UNAUTHORIZED
     assert _classify_stderr("HTTP Error 404: Not Found") is ErrorReason.NOT_FOUND
     assert _classify_stderr("HTTP Error 429") is ErrorReason.QUOTA
     assert _classify_stderr("operation timed out") is ErrorReason.TIMEOUT
@@ -163,9 +167,55 @@ async def test_stderr_classification():
 
 
 @pytest.mark.asyncio
-async def test_subprocess_killed_on_timeout():
+async def test_subprocess_killed_on_timeout(monkeypatch):
     client = SoundCloudClient(timeout=0.3, concurrency=1)
-    started = asyncio.get_running_loop().time()
-    with pytest.raises((TimeoutError, asyncio.TimeoutError)):
-        await client._run_extractor(["--version-extra-sleep-never"])
-    assert asyncio.get_running_loop().time() - started < 5
+    create_subprocess = asyncio.create_subprocess_exec
+    process = None
+
+    async def start_slow_child(*_command, **kwargs):
+        nonlocal process
+        process = await create_subprocess(sys.executable, "-c", "import time; time.sleep(60)", **kwargs)
+        return process
+
+    monkeypatch.setattr("bot.sources.ytdlp.asyncio.create_subprocess_exec", start_slow_child)
+    with pytest.raises(SourceError) as excinfo:
+        await client.search_tracks("test")
+    assert excinfo.value.reason is ErrorReason.TIMEOUT
+    assert process is not None and process.returncode is not None
+
+
+@pytest.mark.asyncio
+async def test_youtube_search_link_resolution_and_audio_keep_the_same_video():
+    video = {"id": "BaW_jenozKc", "title": "Test Video", "uploader": "Test Channel", "duration": 10}
+    watch = "https://www.youtube.com/watch?v=BaW_jenozKc"
+    audio_url = "https://media.example/audio.webm"
+    calls = []
+
+    def extract(args):
+        calls.append(args)
+        if args[-1] == "ytsearch5:test video":
+            return json.dumps({"entries": [None, video, dict(video, id="bad/id")]})
+        return json.dumps(dict(video, url=audio_url, http_headers={"User-Agent": "test"}, protocol="https"))
+
+    manager = SourceManager(None, youtube=fake_client(extract, YouTubeClient))
+    results = await manager.search("test video", source=SourceKind.YOUTUBE)
+    assert len(results.tracks) == 1
+    track = results.tracks[0]
+    assert (track.source, track.url) == (SourceKind.YOUTUBE, watch)
+    resolved = await manager.resolve("https://youtu.be/BaW_jenozKc?list=PLabc")
+    assert resolved.tracks == [track]
+    stream = await manager.open_stream(track)
+    assert (stream.url, stream.headers, stream.protocol) == (audio_url, {"User-Agent": "test"}, "https")
+    assert calls[0] == ["--flat-playlist", "-J", "ytsearch5:test video"]
+    assert all("--no-playlist" in args and args[-1] == watch for args in calls[1:])
+
+
+@pytest.mark.asyncio
+async def test_youtube_music_and_youtube_batch_playlists_do_not_route_to_a_video():
+    manager = SourceManager(None, youtube=fake_client(lambda _: pytest.fail("unexpected extraction"), YouTubeClient))
+    with pytest.raises(SourceError) as music:
+        await manager.resolve("https://music.youtube.com/watch?v=BaW_jenozKc")
+    with pytest.raises(SourceError) as playlist:
+        await manager.resolve("https://www.youtube.com/playlist?list=PLabc")
+    assert music.value.reason is ErrorReason.SOURCE_DISABLED
+    assert playlist.value.reason is ErrorReason.UNSUPPORTED_TYPE

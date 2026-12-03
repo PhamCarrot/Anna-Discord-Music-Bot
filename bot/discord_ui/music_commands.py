@@ -6,13 +6,14 @@ from bot.discord_ui.panels import (
     ConfirmActionView,
     ConfirmStopView,
     QueueView,
-    TrackSelectView,
     format_duration,
     render_queue_page,
+    status_card,
 )
+from bot.discord_ui.search_results import SearchResultsView
 from bot.discord_ui.setup_views import SetupWizardView, setup_summary, validate_channels
 from bot.links import looks_like_url
-from bot.models import SourceError, reason_text
+from bot.models import ErrorReason, SourceError, SourceKind, reason_text
 from bot.playback.models import LoopMode, SessionState
 
 
@@ -111,7 +112,9 @@ class MusicCog(commands.Cog):
     @app_commands.command(name="help", description="Show music bot help")
     async def help(self, interaction: discord.Interaction) -> None:
         content = (
-            "Playback: `/play` with a URL or track name, `/nowplaying`, `/queue list`, `/pause`, `/resume`, "
+            "Search YouTube with `/play` and a track name. Choose **SoundCloud** in `source` to search there. "
+            "You can also paste a direct link.\n"
+            "Playback: `/nowplaying`, `/queue list`, `/pause`, `/resume`, "
             "`/next`, `/previous`, `/stop`, `/shuffle`, `/loop`, `/seek`, `/volume`.\n"
             "Library: `/playlist` for server playlists and `/favourite` for your own tracks.\n"
             "Join the bot's voice channel to control playback. Administrators can use `/setup` and `/settings`."
@@ -119,8 +122,14 @@ class MusicCog(commands.Cog):
         await self.bot.send_ephemeral(interaction, content)
 
     @app_commands.command(name="play", description="Play a track or playlist by URL, or search by name")
-    @app_commands.describe(query="SoundCloud URL or track name")
-    async def play(self, interaction: discord.Interaction, query: str) -> None:
+    @app_commands.describe(query="Track or playlist URL, or track name", source="Search source (defaults to YouTube)")
+    @app_commands.choices(source=[
+        app_commands.Choice(name="YouTube", value=SourceKind.YOUTUBE.value),
+        app_commands.Choice(name="SoundCloud", value=SourceKind.SOUNDCLOUD.value),
+    ])
+    async def play(
+        self, interaction: discord.Interaction, query: str, source: app_commands.Choice[str] | None = None
+    ) -> None:
         if await self.bot.require_music_channel(interaction) is None:
             return
         await interaction.response.defer(ephemeral=True)
@@ -181,11 +190,24 @@ class MusicCog(commands.Cog):
                     )
                     return
                 result = await self.bot.enqueue_tracks(interaction, tracks)
-                await interaction.followup.send(result.message, ephemeral=True)
+                if result.ok:
+                    track = tracks[0]
+                    title = discord.utils.escape_markdown(track.title[:160])
+                    requester = discord.utils.escape_markdown(interaction.user.display_name[:80])
+                    details = f"**{title}**\n{format_duration(track.duration_seconds)} · Requested by {requester}"
+                    await interaction.followup.send(
+                        view=status_card("Track added", details),
+                        ephemeral=True,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                else:
+                    await interaction.followup.send(result.message, ephemeral=True)
                 return
-            results = await self.bot.sources.search(query, limit=5)
+            search_source = SourceKind(source.value) if source is not None else SourceKind.YOUTUBE
+            source_name = source.name if source is not None else "YouTube"
+            results = await self.bot.sources.search(query, limit=5, source=search_source)
         except SourceError as exc:
-            detail = reason_text(exc.reason)
+            detail = exc.message if exc.reason is ErrorReason.UNSUPPORTED_TYPE else reason_text(exc.reason)
             if exc.retry_after:
                 detail += f" Try again in about {int(exc.retry_after)} seconds."
             await interaction.followup.send(detail, ephemeral=True)
@@ -194,17 +216,12 @@ class MusicCog(commands.Cog):
             await interaction.followup.send("No playable tracks matched your search.", ephemeral=True)
             return
 
-        async def selected(select_interaction: discord.Interaction, track) -> None:
-            result = await self.bot.enqueue_tracks(select_interaction, [track])
-            await select_interaction.response.edit_message(content=result.message, view=None)
-
-        lines = ["Pick a track within 60 seconds:"]
-        for index, track in enumerate(results.tracks, 1):
-            lines.append(f"`{index}.` **{track.title}** — {track.artist} `{format_duration(track.duration_seconds)}`")
-        await interaction.followup.send(
-            "\n".join(lines),
-            view=TrackSelectView(interaction.user.id, results.tracks, selected),
+        view = SearchResultsView(interaction.user.id, query, source_name, results.tracks, self.bot.enqueue_tracks)
+        view.message = await interaction.followup.send(
+            view=view,
             ephemeral=True,
+            wait=True,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @app_commands.command(name="nowplaying", description="Show or refresh the Now Playing panel")
@@ -212,15 +229,25 @@ class MusicCog(commands.Cog):
         if await self.bot.require_music_channel(interaction) is None:
             return
         session = self.bot.playback.get(interaction.guild.id)
-        if session is None:
+        if session is None or session.state is SessionState.ENDED:
             await self.bot.send_ephemeral(interaction, "There is no active playback session.")
             return
+        await interaction.response.defer(ephemeral=True)
         panel = await self.bot.get_panel(session)
         if panel is None:
-            await self.bot.send_ephemeral(interaction, "I couldn't access the configured music channel.")
+            await interaction.followup.send("I couldn't access the configured music channel.", ephemeral=True)
             return
-        await panel.refresh(session, regenerate_banner=session.current is not None)
-        await self.bot.send_ephemeral(interaction, "Updated Now Playing.")
+        try:
+            await panel.refresh(session, regenerate_banner=session.current is not None)
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "Discord denied access to the Now Playing panel. Check the bot's channel permissions in `/settings`.",
+                ephemeral=True,
+            )
+        except discord.HTTPException as exc:
+            await interaction.followup.send(f"Discord couldn't update Now Playing (HTTP {exc.status}).", ephemeral=True)
+        else:
+            await interaction.followup.send("Updated Now Playing.", ephemeral=True)
 
     @app_commands.command(name="pause", description="Pause playback")
     async def pause(self, interaction: discord.Interaction) -> None:

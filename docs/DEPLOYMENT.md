@@ -20,7 +20,7 @@ Supply values through the environment or a local `.env` copied from [the templat
 1. Select the Python 3.11 or 3.12 profile and import this repository.
 2. Set the required values in **Environment**. Point the data directory to storage that survives a redeploy.
 3. Use `python main.py --preflight` as the startup command for the check. Read the console output, then set the start command to `python main.py`.
-4. Check FFmpeg and libopus in the selected runtime. An FFmpeg binary alone does not provide the libopus library that Python needs.
+4. Check FFmpeg and libopus in the selected runtime. For YouTube, check that `deno --version` (2.3 or newer) or `node --version` (22 or newer) works in the Python profile's startup environment.
 5. Verify that a test playlist survives a restart and a redeploy before relying on the instance for storage. [BotKeep Python guide](https://botkeep.cloud/docs/python)
 
 ## Linux with systemd
@@ -31,6 +31,8 @@ Install the system packages. On Debian or Ubuntu with Python 3.11 or 3.12:
 sudo apt-get update
 sudo apt-get install --no-install-recommends python3 python3-venv ffmpeg libopus0 sqlite3
 ```
+
+Install [Deno or Node.js](https://github.com/yt-dlp/yt-dlp/wiki/EJS#step-1-install-a-supported-javascript-runtime) for YouTube playback. Make the executable available on the service's PATH.
 
 Place a checkout at `/opt/anna` and create its virtual environment:
 
@@ -85,6 +87,8 @@ sudo journalctl -u anna-musicbot -n 60 --no-pager
 ```
 
 Keep the host's outbound UDP available for Discord Voice. Preflight checks the local binaries and directory permissions. Verify voice separately by playing an available track in a test channel.
+
+Check YouTube search and voice playback separately. The audio request can require sign-in or return HTTP 403 even when search works. If that happens, try `/play` with `source:SoundCloud`.
 
 ## Backups and troubleshooting
 

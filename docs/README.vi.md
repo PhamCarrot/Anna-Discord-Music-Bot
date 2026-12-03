@@ -2,13 +2,13 @@
 
 [English](../README.md)
 
-Anna là bot nhạc Discord cho server nhỏ, chạy trên máy hoặc VPS của bạn. Bot phát bài công khai từ SoundCloud vào kênh thoại. Bạn có thể tìm theo tên, gửi link để thêm vào hàng đợi và dùng bảng **Now Playing** để điều khiển.
+Anna là bot nhạc Discord cho server nhỏ, chạy trên máy hoặc VPS của bạn. Bot phát nhạc từ YouTube và SoundCloud trong kênh thoại. Bạn có thể tìm theo tên, gửi link để thêm vào hàng đợi và dùng bảng **Now Playing** để điều khiển.
 
 Mỗi server có hàng đợi và playlist chung. Danh sách yêu thích thuộc về người đã lưu bài. Bot lưu cài đặt, playlist và bài yêu thích trong SQLite.
 
 ## Cài bot
 
-Cần Python 3.11 hoặc 3.12, FFmpeg hỗ trợ HTTPS/HLS và AAC, cùng libopus. yt-dlp được cài cùng các thư viện Python của bot.
+Cần Python 3.11 hoặc 3.12, FFmpeg hỗ trợ HTTPS/HLS và AAC, cùng libopus. Để phát YouTube, thêm [Deno 2.3+ hoặc Node.js 22+](https://github.com/yt-dlp/yt-dlp/wiki/EJS) vào PATH của tiến trình bot. yt-dlp và các script dành cho YouTube được cài cùng thư viện Python.
 
 1. Tạo app trong [Discord Developer Portal](https://discord.com/developers/applications). Bật **Guild Install** và chọn scope `bot` cùng `applications.commands`.
 2. Mời app vào server. Cấp quyền **View Channel**, **Send Messages**, **Embed Links**, **Attach Files**, **Read Message History**, **Connect** và **Speak** ở các kênh bot sử dụng.
@@ -37,12 +37,14 @@ Cần Python 3.11 hoặc 3.12, FFmpeg hỗ trợ HTTPS/HLS và AAC, cùng libopu
 
 | Lệnh | Tác dụng |
 | --- | --- |
-| `/play` | Tìm trên SoundCloud hoặc thêm bài, playlist từ link. |
+| `/play` | Hiện tối đa năm kết quả YouTube, mỗi bài có nút Queue. Chọn `source:SoundCloud` để tìm trên SoundCloud. Link dùng nền tảng tương ứng. |
 | `/nowplaying` | Mở bảng điều khiển, xem bài đang phát và hàng đợi. |
 | `/queue list`, `/queue remove`, `/queue move` | Xem, xóa hoặc đổi vị trí bài chờ. |
 | `/seek`, `/shuffle`, `/loop`, `/volume` | Tua bài, xáo trộn, lặp và chỉnh âm lượng. |
 | `/playlist`, `/favourite` | Quản lý playlist chung và bài yêu thích cá nhân. |
 | `/setup`, `/settings`, `/help` | Cấu hình kênh nhạc và xem hướng dẫn lệnh. |
+
+Anna nhận link video YouTube riêng lẻ, link bài và playlist SoundCloud. YouTube có thể trả kết quả tìm kiếm nhưng từ chối phát audio trên một số host. Hãy dùng nội dung bạn có quyền chia sẻ trong kênh thoại.
 
 Bot hiển thị giao diện tiếng Anh. Xem [hướng dẫn triển khai](DEPLOYMENT.md) nếu chạy Linux hoặc BotKeep Cloud, hoặc [tài liệu phát triển](DEVELOPMENT.md) để xem cấu trúc mã và cách chạy test.
 

@@ -1,11 +1,15 @@
 import asyncio
 import io
+import logging
 import math
 
 import discord
 
+from bot.models import SourceKind
 from bot.playback.models import QueueItem, SessionState
 from bot.playback.session import PlaybackSession
+
+log = logging.getLogger(__name__)
 
 
 def format_duration(seconds: float | int | None) -> str:
@@ -19,14 +23,6 @@ def format_duration(seconds: float | int | None) -> str:
     return f"{minutes}:{secs:02d}"
 
 
-def progress_bar(position: float, duration: int | None, width: int = 18) -> str:
-    if not duration:
-        return "─" * width
-    ratio = min(1.0, max(0.0, position / duration))
-    filled = min(width, int(math.floor(ratio * width)))
-    return "█" * filled + "─" * (width - filled)
-
-
 def item_line(index: int, item: QueueItem) -> str:
     duration = format_duration(item.track.duration_seconds)
     return (
@@ -35,38 +31,38 @@ def item_line(index: int, item: QueueItem) -> str:
     )
 
 
-def render_now_playing(session: PlaybackSession) -> str:
+def render_now_playing(session: PlaybackSession, *, with_banner: bool = False) -> str:
     snapshot = session.snapshot()
-    state = snapshot["state"]
-    loop = snapshot["loop"]
-    volume = snapshot["volume"]
     current = snapshot["current"]
-    queue = snapshot["queue"]
+    queue_summary = f'Queue {len(snapshot["queue"])} · Loop {snapshot["loop"]} · Volume {snapshot["volume"]}%'
     if current is None:
-        return (
-            f"**Now Playing**\nNo track is playing. Tracks queued: {len(queue)}. Loop `{loop}` · Volume `{volume}%`"
-        )
-    position = float(snapshot["position"])
-    duration = current.track.duration_seconds
-    state_text = {
-        SessionState.OPENING.value: "Opening stream",
+        error = snapshot["last_playback_error"]
+        status = f"Playback failed. {error}" if error else "Waiting for a track."
+        return f"### Now playing\n{status}\n-# {queue_summary}"
+    state = snapshot["state"]
+    status = {
+        SessionState.OPENING.value: "Reopening audio" if current.attempts else "Opening audio",
         SessionState.PLAYING.value: "Playing",
         SessionState.PAUSED.value: "Paused",
-        SessionState.WAITING.value: "Waiting",
-        SessionState.ENDED.value: "Ended",
-    }.get(str(state), str(state))
-    lines = [
-        "**Now Playing**",
-        f"**{current.track.title}** — {current.track.artist}",
-        f"{state_text} · `{format_duration(position)} {progress_bar(position, duration)} {format_duration(duration)}`",
-        (
-            f"Source: {current.track.url}\nRequested by: {current.requested_by_name} · "
-            f"Queued: {len(queue)} · Loop `{loop}` · Volume `{volume}%`"
-        ),
-    ]
+    }.get(state, "Waiting")
     if not session.accepting_new_tracks:
-        lines.append("This session will finish its queue before it leaves.")
-    return "\n".join(lines)
+        status += " · Finishing the current queue"
+    if with_banner:
+        return f"-# {status} · {queue_summary}"
+    title = discord.utils.escape_markdown(current.track.title[:160])
+    artist = discord.utils.escape_markdown(current.track.artist[:100])
+    requester = discord.utils.escape_markdown(current.requested_by_name[:80])
+    duration = format_duration(current.track.duration_seconds)
+    return f"### {title}\n{artist} · {duration} · Requested by {requester}\n-# {status} · {queue_summary}"
+
+
+def status_card(title: str, body: str) -> discord.ui.LayoutView:
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(
+        discord.ui.TextDisplay(f"### {title}\n{body}"),
+        accent_colour=discord.Colour(0x558C87),
+    ))
+    return view
 
 
 def render_queue_page(session: PlaybackSession, page: int, per_page: int = 10) -> tuple[str, int]:
@@ -90,27 +86,46 @@ def render_queue_page(session: PlaybackSession, page: int, per_page: int = 10) -
     return "\n".join(lines), page
 
 
-class NowPlayingView(discord.ui.View):
+class NowPlayingView(discord.ui.LayoutView):
+    controls = discord.ui.ActionRow()
+    library = discord.ui.ActionRow()
+
     def __init__(self, bot, guild_id: int, session: PlaybackSession):
         super().__init__(timeout=None)
         self.bot = bot
         self.guild_id = guild_id
         self.session = session
         self.last_generation: int | None = None
+        self.clear_items()
+
+    def render(self, session: PlaybackSession, *, with_banner: bool) -> None:
+        self.update_state(session)
+        current = session.current.item if session.current else None
+        accent = 0xCF744F if current is not None and current.track.source is SourceKind.SOUNDCLOUD else 0x558C87
+        box = discord.ui.Container(accent_colour=discord.Colour(accent))
+        if with_banner:
+            description = render_now_playing(session)[:500]
+            box.add_item(discord.ui.MediaGallery(
+                discord.MediaGalleryItem("attachment://now-playing.png", description=description)
+            ))
+        box.add_item(discord.ui.TextDisplay(render_now_playing(session, with_banner=with_banner)))
+        box.add_item(self.controls)
+        box.add_item(self.library)
+        self.clear_items().add_item(box)
 
     def update_state(self, session: PlaybackSession) -> None:
         self.last_generation = session.generation
         self.pause_resume.label = "Resume" if session.state is SessionState.PAUSED else "Pause"
-        self.previous.disabled = session.state is SessionState.ENDED
-        self.pause_resume.disabled = session.state is SessionState.ENDED
-        self.next_track.disabled = session.state is SessionState.ENDED
+        self.previous.disabled = session.current is None and not session.history
+        self.pause_resume.disabled = session.state not in {SessionState.PLAYING, SessionState.PAUSED}
+        self.next_track.disabled = session.current is None
         self.queue_button.disabled = False
         self.stop_button.disabled = session.state is SessionState.ENDED
         self.favourite.disabled = session.current is None
 
     def disable_all(self) -> None:
-        for child in self.children:
-            child.disabled = True
+        for button in [*self.controls.children, *self.library.children]:
+            button.disabled = True
 
     async def _session(self, interaction: discord.Interaction) -> PlaybackSession | None:
         session = self.bot.playback.get(self.guild_id)
@@ -122,36 +137,34 @@ class NowPlayingView(discord.ui.View):
             return None
         return session
 
-    async def _reply_result(self, interaction: discord.Interaction, result) -> None:
-        if interaction.response.is_done():
+    async def _control(self, interaction: discord.Interaction, operation) -> None:
+        await interaction.response.defer()
+        result = await operation()
+        if not result.ok:
             await interaction.followup.send(result.message, ephemeral=True)
-        else:
-            await interaction.response.send_message(result.message, ephemeral=True)
 
-    @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary, row=0)
+    @controls.button(label="Previous", style=discord.ButtonStyle.secondary)
     async def previous(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         session = await self._session(interaction)
         if session is not None:
-            await self._reply_result(interaction, await session.previous_track())
+            await self._control(interaction, session.previous_track)
 
-    @discord.ui.button(label="Pause", style=discord.ButtonStyle.primary, row=0)
+    @controls.button(label="Pause", style=discord.ButtonStyle.primary)
     async def pause_resume(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         session = await self._session(interaction)
         if session is None:
             return
-        if session.state is SessionState.PAUSED:
-            result = await session.resume()
-        else:
-            result = await session.pause()
-        await self._reply_result(interaction, result)
+        operation = session.resume if session.state is SessionState.PAUSED else session.pause
+        await self._control(interaction, operation)
 
-    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary, row=0)
+    @controls.button(label="Next", style=discord.ButtonStyle.secondary)
     async def next_track(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         session = await self._session(interaction)
         if session is not None:
-            await self._reply_result(interaction, await session.next_track(self.last_generation))
+            generation = self.last_generation
+            await self._control(interaction, lambda: session.next_track(generation))
 
-    @discord.ui.button(label="Queue", style=discord.ButtonStyle.secondary, row=1)
+    @library.button(label="Queue", style=discord.ButtonStyle.secondary)
     async def queue_button(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         session = await self._session(interaction)
         if session is None:
@@ -161,7 +174,7 @@ class NowPlayingView(discord.ui.View):
             content, view=QueueView(session, interaction.user.id, page), ephemeral=True
         )
 
-    @discord.ui.button(label="Stop", style=discord.ButtonStyle.danger, row=1)
+    @controls.button(label="Stop", style=discord.ButtonStyle.danger)
     async def stop_button(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         session = await self._session(interaction)
         if session is None:
@@ -173,7 +186,7 @@ class NowPlayingView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(label="Favourite", style=discord.ButtonStyle.secondary, row=1)
+    @library.button(label="Favourite", style=discord.ButtonStyle.secondary)
     async def favourite(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         session = await self._session(interaction)
         if session is None or session.current is None:
@@ -232,8 +245,12 @@ class ConfirmStopView(discord.ui.View):
                 view=None,
             )
             return
+        await interaction.response.defer()
         result = await self.bot.playback.stop_and_remove(self.session.guild_id)
-        await interaction.response.edit_message(content=result.message, view=None)
+        title = "Music stopped" if result.ok else "Couldn't stop playback"
+        await interaction.edit_original_response(
+            content=None, embeds=[], attachments=[], view=status_card(title, result.message)
+        )
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
@@ -301,63 +318,68 @@ class PanelController:
         self.session = session
         self.message: discord.Message | None = None
         self.view = NowPlayingView(bot, guild_id, session)
-        self._progress_task: asyncio.Task | None = None
         self._banner_item_id: str | None = None
+        self._finished = False
         self._lock = asyncio.Lock()
 
     async def refresh(self, session: PlaybackSession, regenerate_banner: bool = False) -> None:
         async with self._lock:
-            content = render_now_playing(session)
-            self.view.update_state(session)
-            file = None
+            if self._finished or session.state is SessionState.ENDED:
+                return
             current = session.current.item if session.current else None
-            if regenerate_banner and current is not None and self._banner_item_id != current.item_id:
+            current_id = current.item_id if current else None
+            has_banner = current_id is not None and self._banner_item_id == current_id
+            file = None
+            if current is not None and regenerate_banner and not has_banner:
+                file = await self._make_banner(current)
+            if self.message is not None:
+                self.view.render(session, with_banner=has_banner or file is not None)
+                edit_kwargs = {}
+                if file is not None:
+                    edit_kwargs["attachments"] = [file]
+                elif self._banner_item_id is not None and not has_banner:
+                    edit_kwargs["attachments"] = []
                 try:
-                    banner = await self.bot.banner_renderer.render(current.item.track)
-                    file = discord.File(io.BytesIO(banner), filename="now-playing.png")
-                    file.description = f"Artwork for {current.item.track.title} by {current.item.track.artist}"
-                    self._banner_item_id = current.item_id
-                except Exception:
-                    file = None
-            try:
-                if self.message is None:
-                    kwargs = {"content": content, "view": self.view}
-                    if file is not None:
-                        kwargs["file"] = file
-                    self.message = await self.channel.send(**kwargs)
-                else:
-                    kwargs = {"content": content, "view": self.view}
-                    if file is not None:
-                        kwargs["attachments"] = [file]
-                    await self.message.edit(**kwargs)
-            except discord.NotFound:
-                self.message = None
-            self._ensure_progress_task(session)
+                    await self.message.edit(
+                        view=self.view, allowed_mentions=discord.AllowedMentions.none(), **edit_kwargs
+                    )
+                except discord.NotFound:
+                    self.message = None
+                    if current is not None and (has_banner or file is not None):
+                        file = await self._make_banner(current)
+            if self.message is None:
+                self.view.render(session, with_banner=file is not None)
+                files = [file] if file is not None else []
+                self.message = await self.channel.send(
+                    view=self.view, files=files, allowed_mentions=discord.AllowedMentions.none()
+                )
+                has_banner = False
+            self._banner_item_id = current_id if has_banner or file is not None else None
 
-    def _ensure_progress_task(self, session: PlaybackSession) -> None:
-        if self._progress_task is not None and not self._progress_task.done():
-            return
-        if session.state is SessionState.ENDED:
-            return
-        self._progress_task = asyncio.create_task(self._progress_loop(session))
-
-    async def _progress_loop(self, session: PlaybackSession) -> None:
+    async def _make_banner(self, item: QueueItem) -> discord.File | None:
+        member = self.channel.guild.me
+        if member is not None and not self.channel.permissions_for(member).attach_files:
+            return None
         try:
-            while session.state is not SessionState.ENDED:
-                await asyncio.sleep(self.bot.config.progress_update_seconds)
-                if session.state is SessionState.PLAYING:
-                    await self.refresh(session)
-        except asyncio.CancelledError:
-            raise
+            banner = await self.bot.banner_renderer.render(item.track, item.requested_by_name)
+            return discord.File(
+                io.BytesIO(banner),
+                filename="now-playing.png",
+                description=f"Artwork for {item.track.title} by {item.track.artist}",
+            )
         except Exception:
-            return
+            log.exception("Could not render Now Playing banner in guild %s", self.guild_id)
+            return None
 
-    async def finish(self, session: PlaybackSession, text: str) -> None:
-        if self._progress_task is not None:
-            self._progress_task.cancel()
-        self.view.disable_all()
-        if self.message is not None:
-            try:
-                await self.message.edit(content=f"{render_now_playing(session)}\n\n{text}", view=self.view)
-            except discord.NotFound:
-                self.message = None
+    async def finish(self, text: str, *, title: str = "Playback ended") -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self.view.stop()
+        async with self._lock:
+            self.view.disable_all()
+            if self.message is not None:
+                try:
+                    await self.message.edit(view=status_card(title, text), attachments=[])
+                except discord.NotFound:
+                    self.message = None
